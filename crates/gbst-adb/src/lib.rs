@@ -25,6 +25,7 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const ADB_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const ADB_REBOOT_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const ADB_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const ADB_CONNECT_RETRY_ATTEMPTS: usize = 5;
 const ADB_CONNECT_RETRY_BACKOFF: Duration = Duration::from_millis(400);
@@ -181,14 +182,24 @@ impl DirectAdb {
     where
         F: FnMut(String),
     {
-        self.wait_ready_until_with_mode(timeout, on_log, AdbWaitLogMode::Detect)
+        self.wait_ready_until_with_mode(timeout, on_log, AdbWaitLogMode::Detect, None)
     }
 
-    fn wait_ready_until_for_reboot<F>(&mut self, timeout: Duration, on_log: F) -> Result<()>
+    fn wait_ready_until_for_reboot<F>(
+        &mut self,
+        timeout: Duration,
+        previous_boot_id: Option<&str>,
+        on_log: F,
+    ) -> Result<()>
     where
         F: FnMut(String),
     {
-        self.wait_ready_until_with_mode(timeout, on_log, AdbWaitLogMode::Reboot)
+        self.wait_ready_until_with_mode(
+            timeout,
+            on_log,
+            AdbWaitLogMode::Reboot,
+            previous_boot_id,
+        )
     }
 
     fn wait_ready_until_with_mode<F>(
@@ -196,6 +207,7 @@ impl DirectAdb {
         timeout: Duration,
         mut on_log: F,
         mode: AdbWaitLogMode,
+        previous_boot_id: Option<&str>,
     ) -> Result<()>
     where
         F: FnMut(String),
@@ -226,6 +238,36 @@ impl DirectAdb {
             if adb_usb_candidate_exists().unwrap_or(false) {
                 current_state = match self.check_usb_state() {
                     Ok(AdbUsbState::Ready) | Ok(AdbUsbState::Recovery) => {
+                        if mode == AdbWaitLogMode::Reboot {
+                            let (current_boot_id, boot_completed) = if previous_boot_id.is_some() {
+                                let probe = self
+                                    .shell(
+                                        "cat /proc/sys/kernel/random/boot_id; getprop sys.boot_completed",
+                                    )
+                                    .unwrap_or_default();
+                                parse_reboot_probe(&probe)
+                            } else {
+                                (
+                                    None,
+                                    self.shell("getprop sys.boot_completed")
+                                        .unwrap_or_default(),
+                                )
+                            };
+
+                            if !reboot_session_is_ready(
+                                previous_boot_id,
+                                current_boot_id.as_deref(),
+                                &boot_completed,
+                            ) {
+                                self.drop_device();
+                                current_state =
+                                    "재부팅 후 새 ADB 세션 및 Android 부팅 완료를 기다리는 중입니다."
+                                        .to_string();
+                                thread::sleep(ADB_POLL_INTERVAL);
+                                continue;
+                            }
+                        }
+
                         self.connected_once = true;
                         match mode {
                             AdbWaitLogMode::Detect => {
@@ -407,12 +449,12 @@ impl DirectAdb {
 
     fn read_model_identity(&mut self) -> String {
         let properties = [
-            "ro.product.vendor.model",
             "ro.product.model",
-            "ro.product.product.model",
             "ro.product.device",
-            "ro.product.vendor.device",
+            "ro.product.product.model",
             "ro.product.product.device",
+            "ro.product.vendor.model",
+            "ro.product.vendor.device",
         ];
         let mut values = Vec::new();
 
@@ -456,6 +498,10 @@ impl DirectAdb {
 
         let _ = self.shell(&format!("settings put system screen_off_timeout {value}"))?;
         Ok(())
+    }
+
+    pub fn screen_off_timeout_display_value(raw: &str) -> String {
+        screen_off_timeout_display_value(raw)
     }
 
     pub fn read_screen_brightness(&mut self) -> Result<u32> {
@@ -1202,9 +1248,19 @@ impl DirectAdb {
     where
         F: FnMut(String),
     {
+        let previous_boot_id = self
+            .shell("cat /proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+
         on_log(spinner_log("adb_reboot", "[ADB] 기기 재부팅 중... │"));
         self.reboot_system()?;
-        self.wait_ready_until_for_reboot(ADB_WAIT_TIMEOUT, |line| on_log(line))?;
+        self.wait_ready_until_for_reboot(
+            ADB_REBOOT_WAIT_TIMEOUT,
+            previous_boot_id.as_deref(),
+            |line| on_log(line),
+        )?;
         thread::sleep(Duration::from_secs(3));
         Ok(())
     }
@@ -1321,39 +1377,44 @@ fn detect_supported_lenovo_model_code(values: &[String]) -> Option<&'static str>
     const MODEL_ALIASES: &[(&str, &str)] = &[
         ("TB9707F", "TB-9707F"),
         ("TB710FU", "TB710FU"),
-        ("TB710FC", "TB710FU"),
+        ("TB710FC", "TB710FC"),
+        ("TB711FU", "TB711FU"),
+        ("TB711FC", "TB711FC"),
         ("TB522FU", "TB522FU"),
-        ("TB522FC", "TB522FU"),
+        ("TB522FC", "TB522FC"),
         ("TB520FU", "TB520FU"),
-        ("TB520FC", "TB520FU"),
+        ("TB520FC", "TB520FC"),
         ("TB378FC", "TB378FC"),
-        ("TB378FU", "TB378FC"),
+        ("TB378FU", "TB378FU"),
+        ("TB390FU", "TB390FU"),
+        ("TB390FC", "TB390FC"),
         ("TB376FC", "TB376FC"),
-        ("TB376FU", "TB376FC"),
+        ("TB376FU", "TB376FU"),
         ("TB375FC", "TB375FC"),
-        ("TB375FU", "TB375FC"),
-        ("TB373FU", "TB375FC"),
-        ("TB373FC", "TB375FC"),
+        ("TB375FU", "TB375FU"),
+        ("TB373FU", "TB373FU"),
+        ("TB373FC", "TB373FC"),
         ("TB371FC", "TB371FC"),
-        ("TB371FU", "TB371FC"),
+        ("TB371FU", "TB371FU"),
         ("TB365FC", "TB365FC"),
-        ("TB365FU", "TB365FC"),
-        ("TB361FU", "TB365FC"),
-        ("TB361FC", "TB365FC"),
+        ("TB365FU", "TB365FU"),
+        ("TB361FU", "TB361FU"),
+        ("TB361FC", "TB361FC"),
         ("TB335FC", "TB335FC"),
-        ("TB335FU", "TB335FC"),
-        ("TB336FU", "TB335FC"),
-        ("TB336FC", "TB335FC"),
+        ("TB335FU", "TB335FU"),
+        ("TB336FU", "TB336FU"),
+        ("TB336FC", "TB336FC"),
         ("TB331FC", "TB331FC"),
-        ("TB331FU", "TB331FC"),
+        ("TB331FU", "TB331FU"),
+        ("TB324ZC", "TB324ZC"),
         ("TB323FC", "TB323FC"),
-        ("TB323FU", "TB323FC"),
+        ("TB323FU", "TB323FU"),
         ("TB322FC", "TB322FC"),
-        ("TB322FU", "TB322FC"),
+        ("TB322FU", "TB322FU"),
         ("TB321FC", "TB321FC"),
-        ("TB321FU", "TB321FC"),
+        ("TB321FU", "TB321FU"),
         ("TB320FC", "TB320FC"),
-        ("TB320FU", "TB320FC"),
+        ("TB320FU", "TB320FU"),
     ];
 
     for value in values {
@@ -1933,6 +1994,47 @@ fn google_stage_complete_log(stage: u8) -> String {
     )
 }
 
+fn screen_off_timeout_display_value(raw: &str) -> String {
+    let value = raw.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("null") {
+        return "알 수 없음".to_string();
+    }
+
+    if value == "2147483647" {
+        return "사용 안 함".to_string();
+    }
+
+    value.to_string()
+}
+
+fn parse_reboot_probe(output: &str) -> (Option<String>, String) {
+    let mut lines = output.lines().map(str::trim);
+    let boot_id = lines
+        .next()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let boot_completed = lines.next().unwrap_or_default().to_string();
+    (boot_id, boot_completed)
+}
+
+fn reboot_session_is_ready(
+    previous_boot_id: Option<&str>,
+    current_boot_id: Option<&str>,
+    boot_completed: &str,
+) -> bool {
+    if boot_completed.trim() != "1" {
+        return false;
+    }
+
+    match previous_boot_id.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(previous) => current_boot_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_some_and(|current| current != previous),
+        None => true,
+    }
+}
+
 fn parse_screen_brightness_value(output: &str) -> Option<u32> {
     for line in output.lines() {
         let value = line.trim();
@@ -2022,6 +2124,38 @@ mod tests {
         assert_eq!(parse_screen_brightness_float("0.3137255"), Some(80));
         assert_eq!(parse_screen_brightness_float("Brightness: 1.0"), Some(255));
         assert_eq!(parse_screen_brightness_float("Brightness: 1.5"), None);
+    }
+
+    #[test]
+    fn preserves_exact_lenovo_sku_instead_of_cross_model_canonicalization() {
+        for model in ["TB373FU", "TB361FU", "TB336FU", "TB390FU", "TB711FU"] {
+            assert_eq!(
+                detect_supported_lenovo_model_code(&[model.to_string()]),
+                Some(model)
+            );
+        }
+    }
+
+    #[test]
+    fn screen_timeout_max_int_is_presented_as_never_without_changing_raw_value() {
+        assert_eq!(screen_off_timeout_display_value("2147483647"), "사용 안 함");
+        assert_eq!(screen_off_timeout_display_value("600000"), "600000");
+        assert_eq!(screen_off_timeout_display_value("null"), "알 수 없음");
+    }
+
+    #[test]
+    fn reboot_probe_keeps_boot_id_and_completion_from_one_shell_response() {
+        let (boot_id, completed) = parse_reboot_probe("new-boot-id\n1\n");
+        assert_eq!(boot_id.as_deref(), Some("new-boot-id"));
+        assert_eq!(completed, "1");
+    }
+
+    #[test]
+    fn reboot_readiness_requires_completed_fresh_boot_when_boot_id_is_known() {
+        assert!(!reboot_session_is_ready(Some("old"), Some("old"), "1"));
+        assert!(!reboot_session_is_ready(Some("old"), Some("new"), "0"));
+        assert!(reboot_session_is_ready(Some("old"), Some("new"), "1"));
+        assert!(reboot_session_is_ready(None, Some("new"), "1"));
     }
 
     #[test]

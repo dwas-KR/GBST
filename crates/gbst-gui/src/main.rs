@@ -1598,7 +1598,7 @@ where
             let trimmed = value.trim().to_string();
             on_log(format!(
                 "[Device] 사용자가 설정한 화면 꺼짐 값: {}",
-                if trimmed.is_empty() { "알 수 없음" } else { trimmed.as_str() }
+                DirectAdb::screen_off_timeout_display_value(&trimmed)
             ));
             if trimmed.is_empty() { None } else { Some(trimmed) }
         }
@@ -1944,13 +1944,13 @@ fn dashboard_model_image_from_info(info: &DashboardInfo) -> DashboardModelImage 
         DashboardModelImage::Tb9707F
     } else if contains_any_model_alias(&model, &["TB710FU", "TB710FC"]) {
         DashboardModelImage::Tb710Fu
-    } else if contains_any_model_alias(&model, &["TB522FU", "TB522FC"]) {
+    } else if contains_any_model_alias(&model, &["TB711FU", "TB711FC", "TB522FU", "TB522FC"]) {
         DashboardModelImage::Tb522Fu
     } else if contains_any_model_alias(&model, &["TB520FU", "TB520FC"]) {
         DashboardModelImage::Tb520Fu
     } else if contains_any_model_alias(&model, &["TB378FC", "TB378FU"]) {
         DashboardModelImage::Tb378Fc
-    } else if contains_any_model_alias(&model, &["TB376FC", "TB376FU"]) {
+    } else if contains_any_model_alias(&model, &["TB390FU", "TB390FC", "TB376FC", "TB376FU"]) {
         DashboardModelImage::Tb376Fc
     } else if contains_any_model_alias(&model, &["TB375FC", "TB375FU", "TB373FU", "TB373FC"]) {
         DashboardModelImage::Tb375Fc
@@ -2579,5 +2579,27 @@ fn split_semver_suffix(value: &str) -> (&str, &str) {
         }
         (Some(index), None) | (None, Some(index)) => (&value[..index], &value[index..]),
         (None, None) => (value, ""),
+    }
+}
+
+
+#[cfg(test)]
+mod model_image_regression_tests {
+    use super::*;
+
+    fn info(model: &str) -> DashboardInfo {
+        let mut info = DashboardInfo::unknown();
+        info.is_lenovo = true;
+        info.model_name = model.to_string();
+        info
+    }
+
+    #[test]
+    fn requested_skus_share_only_their_visual_assets() {
+        assert_eq!(dashboard_model_image_from_info(&info("TB336FU")), DashboardModelImage::Tb335Fc);
+        assert_eq!(dashboard_model_image_from_info(&info("TB361FU")), DashboardModelImage::Tb365Fc);
+        assert_eq!(dashboard_model_image_from_info(&info("TB373FU")), DashboardModelImage::Tb375Fc);
+        assert_eq!(dashboard_model_image_from_info(&info("TB390FU")), DashboardModelImage::Tb376Fc);
+        assert_eq!(dashboard_model_image_from_info(&info("TB711FU")), DashboardModelImage::Tb522Fu);
     }
 }

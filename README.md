@@ -1,4 +1,6 @@
 # GBST (Google Basic Service Tool)
+[![License: GPLv3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+
 GBST is a Windows tool for installing, repairing, and updating Google services on Lenovo Android tablets.
 It simplifies the process with a user-friendly interface, eliminating the need for manual ADB commands.
 

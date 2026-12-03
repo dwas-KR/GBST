@@ -1,7 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
 use crate::error::{GbstError, Result};
 use crate::model::ApkEntry;
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const REMOTE_APK_CATALOG_URL: &str =
     "https://raw.githubusercontent.com/dwas-KR/GBST/refs/heads/Download/GBST_apk.txt";
@@ -13,48 +13,17 @@ pub struct ApkCatalog {
 }
 
 impl ApkCatalog {
-    pub fn load_from_github_text<F>(url: &str, mut on_log: F) -> Result<Self>
+    pub fn load_from_github_text<F>(_url: &str, mut on_log: F) -> Result<Self>
     where
         F: FnMut(String),
     {
-        let url = url.trim();
-        if !(url.starts_with("https://raw.githubusercontent.com/")
-            || url.starts_with("https://gist.githubusercontent.com/"))
-        {
-            return Err(GbstError::Catalog(
-                "GitHub raw URL만 사용할 수 있습니다. raw.githubusercontent.com 주소를 입력해주세요."
-                    .to_string(),
-            ));
-        }
-
-        on_log("__SPINNER__|apk_catalog|[APK] GitHub 텍스트 읽는 중... │".to_string());
-
-        let request_url = cache_busted_catalog_url(url);
-        let text = ureq::get(&request_url)
-            .set("User-Agent", concat!("GBST/", env!("CARGO_PKG_VERSION")))
-            .set("Accept", "text/plain, text/*;q=0.9, */*;q=0.1")
-            .set("Cache-Control", "no-cache")
-            .set("Pragma", "no-cache")
-            .call()
-            .map_err(|err| GbstError::Download(format!("GitHub APK 링크 파일 다운로드 실패: {err}")))?
-            .into_string()
-            .map_err(|err| GbstError::Download(format!("GitHub APK 링크 파일 읽기 실패: {err}")))?;
-
-        let catalog = match Self::parse(&text) {
-            Ok(catalog) => catalog,
-            Err(remote_error) => {
-                on_log(format!(
-                    "[APK] GitHub APK 링크 파일이 평문 카탈로그 형식이 아니어서 프로그램에 포함된 공개 GBST_apk.txt를 사용합니다: {remote_error}"
-                ));
-                Self::parse(BUNDLED_APK_CATALOG_TEXT).map_err(|bundled_error| {
-                    GbstError::Catalog(format!(
-                        "GitHub APK 링크 파일과 프로그램 내장 카탈로그를 모두 읽지 못했습니다: remote={remote_error} / bundled={bundled_error}"
-                    ))
-                })?
-            }
-        };
-
-        on_log("__SPINNER__|apk_catalog|[APK] GitHub 텍스트를 확인했습니다.".to_string());
+        on_log(
+            "__SPINNER__|apk_catalog|[APK] 프로그램에 포함된 공개 GBST_apk.txt를 사용합니다."
+                .to_string(),
+        );
+        let catalog = Self::parse(BUNDLED_APK_CATALOG_TEXT)?;
+        catalog.verify_release_origin()?;
+        on_log("__SPINNER__|apk_catalog|[APK] 내장 카탈로그 확인 완료.".to_string());
         Ok(catalog)
     }
 
@@ -112,9 +81,9 @@ impl ApkCatalog {
                 )));
             }
 
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
+            if !url.starts_with("https://") {
                 return Err(GbstError::Catalog(format!(
-                    "{line_no}번째 줄의 링크는 http/https로 시작해야 합니다: {url}"
+                    "{line_no}번째 줄의 링크는 HTTPS여야 합니다: {url}"
                 )));
             }
 
@@ -127,6 +96,21 @@ impl ApkCatalog {
         }
 
         Ok(Self { by_android })
+    }
+
+    fn verify_release_origin(&self) -> Result<()> {
+        const TRUSTED: &str = "https://github.com/dwas-KR/GBST-APK/releases/download/";
+        for entries in self.by_android.values() {
+            for entry in entries {
+                if !entry.url.starts_with(TRUSTED) {
+                    return Err(GbstError::Catalog(format!(
+                        "{}번째 줄: 허용되지 않은 APK 배포 주소: {}",
+                        entry.line_no, entry.url
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn entries_for_android(&self, android_major: u32) -> Result<Vec<ApkEntry>> {
@@ -146,15 +130,6 @@ impl ApkCatalog {
     pub fn android_versions(&self) -> Vec<u32> {
         self.by_android.keys().copied().collect()
     }
-}
-
-fn cache_busted_catalog_url(url: &str) -> String {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let separator = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{separator}gbst_cache={nonce}")
 }
 
 fn parse_android_header(line: &str) -> Option<u32> {
@@ -220,19 +195,33 @@ com.google.android.onetimeinitializer: O
     }
 
     #[test]
+    fn remote_catalog_rejects_unknown_asset_origins() {
+        let catalog = ApkCatalog::parse(
+            "# Android 16\ncom.android.vending: https://untrusted.example/store.apk\n",
+        )
+        .unwrap();
+        assert!(catalog.verify_release_origin().is_err());
+        let bundled = ApkCatalog::parse(BUNDLED_APK_CATALOG_TEXT).unwrap();
+        assert!(bundled.verify_release_origin().is_ok());
+    }
+
+    #[test]
     fn bundled_catalog_uses_plain_github_release_links() {
-        assert!(BUNDLED_APK_CATALOG_TEXT.trim_start().starts_with("# Android 13"));
+        assert!(
+            BUNDLED_APK_CATALOG_TEXT
+                .trim_start()
+                .starts_with("# Android 13")
+        );
         let parsed = ApkCatalog::parse(BUNDLED_APK_CATALOG_TEXT).unwrap();
         for android in 13..=17 {
             let entries = parsed.entries_for_android(android).unwrap();
             assert!(!entries.is_empty());
             assert!(entries.iter().all(|entry| {
                 entry.url.starts_with(
-                    "https://github.com/dwas-KR/GBST-APK/releases/download/apk-2026.08.29/",
+                    "https://github.com/dwas-KR/GBST-APK/releases/download/apk-2026.12.03/",
                 )
             }));
         }
         assert!(parsed.entries_for_android(18).is_err());
     }
-
 }

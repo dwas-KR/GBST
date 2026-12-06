@@ -19,8 +19,70 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+static ADB_TRACE_SINK: OnceLock<Mutex<Option<Sender<String>>>> = OnceLock::new();
+static ADB_TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_adb_trace_sink(sender: Sender<String>) {
+    let cell = ADB_TRACE_SINK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(sender);
+    }
+}
+
+pub fn set_adb_trace_enabled(enabled: bool) {
+    ADB_TRACE_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+pub fn adb_trace_enabled() -> bool {
+    ADB_TRACE_ENABLED.load(Ordering::SeqCst)
+}
+
+fn emit_adb_trace<F: FnOnce() -> String>(build: F) {
+    if !ADB_TRACE_ENABLED.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(cell) = ADB_TRACE_SINK.get() else { return };
+    let Ok(guard) = cell.lock() else { return };
+    if let Some(sender) = guard.as_ref() {
+        let _ = sender.send(build());
+    }
+}
+
+pub fn terminate_adb_fastboot_processes() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        for exe in ["adb.exe", "fastboot.exe"] {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/IM", exe])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+fn trace_preview(output: &str, limit: usize) -> String {
+    let trimmed = output.trim();
+    if trimmed.chars().count() <= limit {
+        return trimmed.replace('\n', " ⏎ ");
+    }
+    let shortened: String = trimmed.chars().take(limit).collect();
+    format!(
+        "{}... [+{} bytes]",
+        shortened.replace('\n', " ⏎ "),
+        trimmed.len().saturating_sub(shortened.len())
+    )
+}
 
 #[cfg(windows)]
 #[cfg(windows)]
@@ -73,6 +135,7 @@ impl GoogleServiceAction {
 struct GooglePackageState {
     installed_for_user: bool,
     disabled: bool,
+    #[allow(dead_code)]
     version_code: Option<u64>,
 }
 
@@ -398,7 +461,9 @@ impl DirectAdb {
         let normalized_display = normalize_model_property(&display_name);
         let normalized_identity = normalize_model_property(&model_identity);
 
-        info.model_name = if !display_name.is_empty()
+        info.model_name = if let Some(marketing) = marketing_name_for_identity(&model_identity) {
+            format!("{marketing} ({model_identity})")
+        } else if !display_name.is_empty()
             && !model_identity.is_empty()
             && !normalized_display.contains(&normalized_identity)
         {
@@ -620,33 +685,15 @@ impl DirectAdb {
     fn assess_google_services_with_versions(
         &mut self,
         android_major: AndroidMajor,
-        local_versions: &std::collections::BTreeMap<String, Vec<u64>>,
+        _local_versions: &std::collections::BTreeMap<String, Vec<u64>>,
     ) -> GoogleServiceAction {
-        let mut update_required = false;
-
         for &package in required_google_packages(android_major) {
             let state = self.read_google_package_state(package);
-
             if !state.installed_for_user || state.disabled {
                 return GoogleServiceAction::RepairRequired;
             }
-
-            if let (Some(installed), Some(downloaded_candidates)) =
-                (state.version_code, local_versions.get(package))
-                && !downloaded_candidates.is_empty()
-                    && downloaded_candidates
-                        .iter()
-                        .all(|downloaded| *downloaded > installed)
-                {
-                    update_required = true;
-                }
         }
-
-        if update_required {
-            GoogleServiceAction::UpdateRequired
-        } else {
-            GoogleServiceAction::Normal
-        }
+        GoogleServiceAction::Normal
     }
 
     pub fn restore_disabled_google_packages_after_install<F>(
@@ -822,25 +869,44 @@ impl DirectAdb {
 
             match result {
                 Ok(_) => {
+                    let output = String::from_utf8_lossy(&stdout).trim().to_string();
                     let summary = command
                         .split_whitespace()
                         .take(4)
                         .collect::<Vec<_>>()
                         .join(" ");
+                    let elapsed_ms = started.elapsed().as_millis();
+                    emit_adb_trace(|| {
+                        format!(
+                            "[SHELL] {command} ({elapsed_ms}ms) => {}",
+                            trace_preview(&output, 400)
+                        )
+                    });
                     record_adb_diagnostic(
                         "ADB Shell OK",
-                        &format!("{summary} ({}ms)", started.elapsed().as_millis()),
+                        &format!("{summary} ({elapsed_ms}ms)"),
                     );
-                    return Ok(String::from_utf8_lossy(&stdout).trim().to_string());
+                    return Ok(output);
                 }
                 Err(err) => {
                     self.drop_device();
                     let stderr_text = String::from_utf8_lossy(&stderr).trim().to_string();
-                    last_error = Some(if stderr_text.is_empty() {
+                    let detail = if stderr_text.is_empty() {
                         format!("ADB shell 실패 `{command}`: {err}")
                     } else {
                         format!("ADB shell 실패 `{command}`: {err} / stderr={stderr_text}")
+                    };
+                    emit_adb_trace(|| {
+                        if stderr_text.is_empty() {
+                            format!("[SHELL ERR] {command}: {err}")
+                        } else {
+                            format!(
+                                "[SHELL ERR] {command}: {err} / stderr={}",
+                                trace_preview(&stderr_text, 200)
+                            )
+                        }
                     });
+                    last_error = Some(detail);
 
                     if attempt + 1 < ADB_TRANSPORT_RETRY_ATTEMPTS {
                         thread::sleep(ADB_TRANSPORT_RETRY_BACKOFF);
@@ -913,6 +979,10 @@ impl DirectAdb {
         on_log(format!(
             "[APK] {package}: APK 전송 검증 완료, Android 패키지 설치 명령을 실행합니다."
         ));
+        let is_gms = package == "com.google.android.gms";
+        if is_gms {
+            self.log_gms_rollback_diagnostics("재설치 직전", &mut on_log);
+        }
         let has_timeout = self
             .shell("command -v timeout")
             .is_ok_and(|output| output.lines().any(|line| line.trim().ends_with("/timeout")));
@@ -926,6 +996,9 @@ impl DirectAdb {
             "[APK] {package}: 설치 명령 반환, 경과 {}초",
             started.elapsed().as_secs()
         ));
+        if is_gms {
+            self.log_gms_rollback_diagnostics("재설치 직후", &mut on_log);
+        }
         let _ = self.shell(&format!("rm -f {remote_path}"));
 
         let output = install_result?;
@@ -1774,9 +1847,99 @@ impl DirectAdb {
         self.wait_ready_until_for_reboot(
             ADB_REBOOT_WAIT_TIMEOUT,
             previous_boot_id.as_deref(),
-            on_log,
+            &mut on_log,
         )?;
+        self.log_gms_rollback_diagnostics("재부팅 직후", &mut on_log);
         Ok(())
+    }
+
+    fn log_gms_rollback_diagnostics<F>(&mut self, stage: &str, on_log: &mut F)
+    where
+        F: FnMut(String),
+    {
+        if !adb_trace_enabled() {
+            return;
+        }
+        const PACKAGE: &str = "com.google.android.gms";
+        on_log(format!("[DIAG] GMS 롤백 진단 ({stage}) 시작"));
+
+        let dumpsys_filter = format!(
+            "dumpsys package {PACKAGE} | grep -E \
+             'codePath=|resourcePath=|versionName=|^\\s+versionCode=|primaryCpuAbi=|installerPackageName=|\
+             firstInstallTime=|lastUpdateTime=|flags=\\[|pkgFlags=\\[|privateFlags=\\[' | head -20"
+        );
+        let signatures_cmd = format!(
+            "dumpsys package {PACKAGE} | grep -E 'Signatures|pastSigs|signatures' | head -10"
+        );
+
+        let checks: [(&str, String); 11] = [
+            ("pm path", format!("pm path --user 0 {PACKAGE}")),
+            (
+                "pm list -f",
+                format!("pm list packages -f --user 0 {PACKAGE}"),
+            ),
+            (
+                "versionCode",
+                format!("pm list packages --show-versioncode --user 0 {PACKAGE}"),
+            ),
+            ("dumpsys 요약", dumpsys_filter),
+            ("서명", signatures_cmd),
+            (
+                "priv-app",
+                "ls -la /system/priv-app/ /product/priv-app/ /system_ext/priv-app/ 2>/dev/null | grep -i gms || echo (없음)".to_string(),
+            ),
+            (
+                "/data overlay",
+                "ls -la /data/app/ 2>/dev/null | grep -i google.android.gms || echo (없음)".to_string(),
+            ),
+            (
+                "region/vendor",
+                "echo zui.region=$(getprop ro.config.zui.region) \
+                 vendor.sku=$(getprop ro.boot.vendor.sku) \
+                 lenovo.sku=$(getprop ro.lenovo.device.sku) \
+                 product.name=$(getprop ro.product.name)"
+                    .to_string(),
+            ),
+            (
+                "ota 설정",
+                "echo setupWizard_auto_update=$(settings get secure setup_wizard_privacy_auto_update) \
+                 ota_process=$(settings get secure lenovo_ota_process) \
+                 ota_disable=$(settings get global ota_disable_automatic_update) \
+                 found_ver=$(settings get secure lenovo_ota_new_version_found)"
+                    .to_string(),
+            ),
+            (
+                "vendor overlay",
+                "ls /vendor/overlay/ 2>/dev/null || echo (없음)".to_string(),
+            ),
+            (
+                "init.gms 스크립트",
+                "grep -rilE 'gms|google' /vendor/etc/init/ /system/etc/init/ 2>/dev/null | head -5 || echo (스캔 실패/권한)".to_string(),
+            ),
+        ];
+
+        for (label, cmd) in &checks {
+            match self.shell(cmd) {
+                Ok(output) => {
+                    let joined = output
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ⏎ ");
+                    let summary = if joined.is_empty() {
+                        "(빈 응답)".to_string()
+                    } else if joined.chars().count() > 400 {
+                        let short: String = joined.chars().take(400).collect();
+                        format!("{short}... [+{} chars]", joined.chars().count() - 400)
+                    } else {
+                        joined
+                    };
+                    on_log(format!("[DIAG] {stage}/{label}: {summary}"));
+                }
+                Err(err) => on_log(format!("[DIAG ERR] {stage}/{label}: {err}")),
+            }
+        }
+        on_log(format!("[DIAG] GMS 롤백 진단 ({stage}) 완료"));
     }
 
     fn ensure_dashboard_ready(&mut self) -> Result<()> {
@@ -1919,6 +2082,15 @@ fn normalize_model_property(value: &str) -> String {
         .filter(|ch| ch.is_ascii_alphanumeric())
         .flat_map(|ch| ch.to_uppercase())
         .collect()
+}
+
+fn marketing_name_for_identity(identity: &str) -> Option<&'static str> {
+    const MARKETING: &[(&str, &str)] = &[("TB324ZC", "Legion Y700 Infinite")];
+    let upper = identity.to_ascii_uppercase();
+    MARKETING
+        .iter()
+        .find(|(code, _)| upper.contains(code))
+        .map(|(_, name)| *name)
 }
 
 fn detect_supported_lenovo_model_code(values: &[String]) -> Option<&'static str> {

@@ -1480,7 +1480,7 @@ dependencies = [
 
 [[package]]
 name = "gbst-adb"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "adb_client",
  "gbst-core",
@@ -1491,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "gbst-core"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "chrono",
  "dirs",
@@ -1506,7 +1506,7 @@ dependencies = [
 
 [[package]]
 name = "gbst-gui"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "chrono",

@@ -88,6 +88,78 @@ fn shell_panel_style(theme: &Theme) -> container::Style {
         ..container::Style::default()
     }
 }
+
+fn shell_warning_palette(theme: &Theme) -> (Color, Color, Color) {
+    let background = theme.palette().background;
+    let is_dark = background.r + background.g + background.b < 1.55;
+    if is_dark {
+        (
+            Color::from_rgb8(77, 55, 22),
+            Color::from_rgb8(255, 227, 168),
+            Color::from_rgb8(245, 190, 73),
+        )
+    } else {
+        (
+            Color::from_rgb8(255, 243, 207),
+            Color::from_rgb8(91, 62, 5),
+            Color::from_rgb8(181, 127, 8),
+        )
+    }
+}
+
+fn shell_warning_outer_style(theme: &Theme) -> container::Style {
+    let (_, _, accent) = shell_warning_palette(theme);
+    container::Style {
+        background: Some(Background::Color(accent)),
+        border: iced::Border {
+            radius: 12.0.into(),
+            ..iced::Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+fn shell_warning_inner_style(theme: &Theme) -> container::Style {
+    let (surface, foreground, _) = shell_warning_palette(theme);
+    container::Style {
+        background: Some(Background::Color(surface)),
+        text_color: Some(foreground),
+        border: iced::Border {
+            radius: 11.0.into(),
+            ..iced::Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+fn shell_warning_text_style(theme: &Theme) -> iced::widget::text::Style {
+    let (_, foreground, _) = shell_warning_palette(theme);
+    iced::widget::text::Style {
+        color: Some(foreground),
+    }
+}
+
+fn shell_warning_button_style(theme: &Theme, status: iced::widget::button::Status) -> iced::widget::button::Style {
+    let (surface, foreground, _) = shell_warning_palette(theme);
+    let disabled = matches!(status, iced::widget::button::Status::Disabled);
+    let hovered = matches!(status, iced::widget::button::Status::Hovered);
+    let background = if disabled {
+        Color::from_rgba(foreground.r, foreground.g, foreground.b, 0.24)
+    } else if hovered {
+        Color::from_rgba(foreground.r, foreground.g, foreground.b, 0.87)
+    } else {
+        foreground
+    };
+    iced::widget::button::Style {
+        background: Some(Background::Color(background)),
+        text_color: if disabled { foreground } else { surface },
+        border: iced::Border {
+            radius: 8.0.into(),
+            ..iced::Border::default()
+        },
+        ..iced::widget::button::Style::default()
+    }
+}
 fn shell_row_style(theme: &Theme) -> container::Style {
     let c = shell_colors(theme);
     container::Style {
@@ -1211,21 +1283,33 @@ impl App {
     fn lt_adb_server_blocking_banner(&self) -> Element<'_, Message> {
         let mut text_content = column![
             text(uix(self.language, "ui.adb.blocking_title"))
-                .size(14).font(lpm_bold_font()),
-            shell_muted(uix(self.language, "ui.adb.blocking_message"), 12)
+                .size(14)
+                .font(lpm_bold_font())
+                .style(shell_warning_text_style)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-        ].spacing(5).width(Length::Fill);
+            text(uix(self.language, "ui.adb.blocking_message"))
+                .size(12)
+                .style(shell_warning_text_style)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill),
+        ]
+        .spacing(5)
+        .width(Length::Fill);
         if let Some(error) = self.adb_server_kill_error.as_deref() {
             text_content = text_content.push(
-                text(format!("{}: {error}",uix(self.language,"ui.adb.kill_failed")))
+                text(format!("{}: {error}", uix(self.language, "ui.adb.kill_failed")))
                     .size(11)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .style(shell_warning_text_style)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
             );
         }
         let permitted = adb_server_kill_allowed(
             self.adb_server_blocking,
-            self.busy || self.worker_rx.is_some() || self.dashboard_refreshing
-                || self.install_cancel.is_some() || self.cache_cleanup_running
+            self.busy
+                || self.worker_rx.is_some()
+                || self.dashboard_refreshing
+                || self.install_cancel.is_some()
+                || self.cache_cleanup_running
                 || self.log_cleanup_running,
             self.adb_server_kill_in_flight,
             self.disclaimer_open,
@@ -1235,20 +1319,42 @@ impl App {
         } else {
             uix(self.language, "ui.adb.kill_button")
         };
-        let content = row![
-            text("⚠").size(18),
+        let action = iced::widget::button(
+            text(label)
+                .size(12)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        )
+        .height(Length::Fixed(42.0))
+        .padding([8.0, 16.0])
+        .style(shell_warning_button_style);
+        let action: Element<'_, Message> = if permitted {
+            action.on_press(Message::KillAdbServer).into()
+        } else {
+            action.into()
+        };
+        let warning_row = row![
+            text("⚠").size(21).style(shell_warning_text_style),
             text_content,
-            shell_action(label, Message::KillAdbServer, permitted, true),
-        ].spacing(12).align_y(iced::Alignment::Center).width(Length::Fill);
-        container(content)
-            .width(Length::Fill)
-            .padding([13.0, 16.0])
-            .style(|theme: &Theme| {
-                let mut c = shell_panel_style(theme);
-                c.border.color = Color::from_rgb8(215, 142, 34);
-                c.border.width = 1.0;
-                c
-            }).into()
+            action,
+        ]
+        .spacing(13)
+        .width(Length::Fill)
+        .align_y(iced::Alignment::Center);
+        container(
+            container(warning_row)
+                .width(Length::Fill)
+                .padding([12.0, 16.0])
+                .style(shell_warning_inner_style),
+        )
+        .width(Length::Fill)
+        .padding(iced::Padding {
+            top: 1.0,
+            right: 1.0,
+            bottom: 1.0,
+            left: 3.0,
+        })
+        .style(shell_warning_outer_style)
+        .into()
     }
 
     fn lt_dashboard_panel(&self) -> Element<'_, Message> {

@@ -224,6 +224,7 @@ const LPM_NAV_TOOLS: &[(NavPage, &'static [u8], &str)] = &[
 enum Message {
     Noop,
     WindowCloseRequested(window::Id),
+    DrainAdbTrace,
     StartupPrepareApks,
     SelectNav(NavPage),
     GoogleStartConfirmed,
@@ -245,6 +246,7 @@ enum Message {
     UsbStatusChecked(Result<String, String>),
     KillAdbServer,
     AdbServerKillFinished(Result<(), String>),
+    ToggleVerboseAdbLogs,
     OpenDiagnosticsFolder,
     OpenLogFolder,
     RequestCacheCleanup,
@@ -453,8 +455,10 @@ struct App {
     dashboard_refreshing: bool,
     adb_server_blocking: bool,
     adb_server_kill_in_flight: bool,
+    verbose_adb_logs: bool,
     adb_server_kill_error: Option<String>,
     worker_rx: Option<Receiver<WorkerEvent>>,
+    adb_trace_rx: Receiver<String>,
     install_cancel: Option<Arc<AtomicBool>>,
     device: Option<DeviceInfo>,
     dashboard_info: DashboardInfo,
@@ -516,6 +520,8 @@ struct App {
 impl App {
     fn new() -> (Self, Task<Message>) {
         let language = detect_initial_language();
+        let (adb_trace_tx, adb_trace_rx) = std::sync::mpsc::channel();
+        gbst_adb::set_adb_trace_sink(adb_trace_tx);
         let mut app = Self {
             active_nav: NavPage::Dashboard,
             sidebar_expanded: false,
@@ -545,8 +551,10 @@ impl App {
             dashboard_refreshing: false,
             adb_server_blocking: false,
             adb_server_kill_in_flight: false,
+            verbose_adb_logs: false,
             adb_server_kill_error: None,
             worker_rx: None,
+            adb_trace_rx,
             install_cancel: None,
             device: None,
             dashboard_info: DashboardInfo::unknown(),
@@ -591,7 +599,7 @@ impl App {
             model_tb321fc_handle: smooth_png_handle(MODEL_TB321FC_IMAGE_BYTES, 180, 108),
             model_tb322fc_handle: smooth_png_handle(MODEL_TB322FC_IMAGE_BYTES, 180, 108),
             model_tb323fc_handle: smooth_png_handle(MODEL_TB323FC_IMAGE_BYTES, 180, 108),
-            model_tb324zc_handle: smooth_png_handle(MODEL_TB324ZC_IMAGE_BYTES, 180, 108),
+            model_tb324zc_handle: smooth_png_handle(MODEL_TB324ZC_IMAGE_BYTES, 108, 108),
             model_tb331fc_handle: smooth_png_handle(MODEL_TB331FC_IMAGE_BYTES, 180, 108),
             model_tb335fc_handle: smooth_png_handle(MODEL_TB335FC_IMAGE_BYTES, 180, 108),
             model_tb365fc_handle: smooth_png_handle(MODEL_TB365FC_IMAGE_BYTES, 180, 108),
@@ -630,10 +638,31 @@ impl App {
             Message::Noop => Task::none(),
             Message::WindowCloseRequested(id) => {
                 if self.busy || self.worker_rx.is_some() {
+                    let msg = gbst_core::log_i18n::log_label(
+                        self.language,
+                        "ui.close_blocked_while_busy",
+                    );
+                    self.push_log(msg);
                     Task::none()
                 } else {
                     iced::window::close(id)
                 }
+            }
+            Message::DrainAdbTrace => {
+                while let Ok(line) = self.adb_trace_rx.try_recv() {
+                    self.push_log(line);
+                }
+                Task::none()
+            }
+            Message::ToggleVerboseAdbLogs => {
+                self.verbose_adb_logs = !self.verbose_adb_logs;
+                gbst_adb::set_adb_trace_enabled(self.verbose_adb_logs);
+                self.push_log(if self.verbose_adb_logs {
+                    "[GBST] ADB 상세 로그 켜짐. shell/dumpsys/DIAG 등 모든 명령이 로그에 표시됩니다."
+                } else {
+                    "[GBST] ADB 상세 로그 꺼짐. 설치 중 핵심 메시지만 표시됩니다."
+                });
+                Task::none()
             }
             Message::DisclaimerToggled(checked) => {
                 if self.disclaimer_open {
@@ -917,13 +946,18 @@ impl App {
                 }
                 self.adb_server_kill_in_flight = true;
                 self.adb_server_kill_error = None;
-                self.push_log("[ADB] 외부 ADB 서버 종료를 요청했습니다.");
+                self.push_log("[ADB] 외부 adb.exe, fastboot.exe 프로세스 종료를 요청했습니다.");
                 Task::perform(
                     async {
-                        tokio::task::spawn_blocking(gbst_adb::kill_adb_server_direct)
-                            .await
-                            .map_err(|error| format!("백그라운드 작업 실패: {error}"))
-                            .and_then(|result| result.map_err(|error| error.to_string()))
+                        tokio::task::spawn_blocking(|| {
+                            let adb_result = gbst_adb::kill_adb_server_direct()
+                                .map_err(|error| error.to_string());
+                            gbst_adb::terminate_adb_fastboot_processes();
+                            adb_result
+                        })
+                        .await
+                        .map_err(|error| format!("백그라운드 작업 실패: {error}"))
+                        .and_then(|result| result)
                     },
                     Message::AdbServerKillFinished,
                 )
@@ -934,7 +968,7 @@ impl App {
                     Ok(()) => {
                         self.adb_server_blocking = false;
                         self.adb_server_kill_error = None;
-                        self.push_log("[ADB] 외부 ADB 서버 종료 완료. USB 연결을 다시 검사합니다.");
+                        self.push_log("[ADB] 외부 adb.exe, fastboot.exe 프로세스 종료 완료. USB 연결을 다시 검사합니다.");
                         if !self.busy && self.worker_rx.is_none() && !self.dashboard_refreshing {
                             self.dashboard_refreshing = true;
                             return Task::perform(
@@ -945,7 +979,7 @@ impl App {
                     }
                     Err(error) => {
                         self.adb_server_kill_error = Some(error.clone());
-                        self.push_log(format!("[ADB] 외부 ADB 서버 종료 실패: {error}"));
+                        self.push_log(format!("[ADB] 외부 adb.exe, fastboot.exe 프로세스 종료 실패: {error}"));
                     }
                 }
                 Task::none()
@@ -1325,6 +1359,10 @@ impl App {
         if self.worker_rx.is_some() {
             subscriptions
                 .push(iced::time::every(LIVE_EVENT_DRAIN_INTERVAL).map(|_| Message::DrainWorker));
+            subscriptions.push(
+                iced::time::every(Duration::from_millis(200))
+                    .map(|_| Message::DrainAdbTrace),
+            );
         }
 
         if self.apk_download_modal_message.is_some() {
@@ -1621,6 +1659,16 @@ impl App {
                             self.language,
                             "폴더 열기",
                             Message::OpenDiagnosticsFolder
+                        ),
+                    ),
+                    settings_row(
+                        self.language,
+                        "ADB 상세 로그",
+                        "shell/dumpsys/getprop 등 모든 명령과 응답을 실시간 로그에 출력합니다. 기본 꺼짐, 재시작 시 초기화.",
+                        settings_move_button(
+                            self.language,
+                            if self.verbose_adb_logs { "끄기" } else { "켜기" },
+                            Message::ToggleVerboseAdbLogs,
                         ),
                     ),
                     settings_row(
@@ -2441,12 +2489,10 @@ impl App {
                     .font(lpm_bold_font())
                     .width(Length::Fill)
                     .align_x(iced::alignment::Horizontal::Center)
-                    .wrapping(iced::widget::text::Wrapping::None),
+                    .wrapping(iced::widget::text::Wrapping::Word),
                 text(ui_text(
                     self.language,
-                    "현재 버전의 문제를
-해결하고 업그레이드한 파일을
-감지했습니다."
+                    "현재 버전의 문제를 해결하고 업그레이드한 파일을 감지했습니다."
                 ))
                 .size(12)
                 .width(Length::Fill)
@@ -2456,29 +2502,41 @@ impl App {
                     .size(10)
                     .width(Length::Fill)
                     .align_x(iced::alignment::Horizontal::Center)
-                    .wrapping(iced::widget::text::Wrapping::None),
+                    .wrapping(iced::widget::text::Wrapping::Word),
                 row![
                     button(
-                        container(text(ui_text(self.language, "파일 업데이트 (권장)")).size(11))
-                            .width(Length::Fill)
-                            .height(Length::Fill)
-                            .align_x(iced::alignment::Horizontal::Center)
-                            .align_y(iced::alignment::Vertical::Center),
+                        container(
+                            text(ui_text(self.language, "파일 업데이트 (권장)"))
+                                .size(11)
+                                .align_x(iced::alignment::Horizontal::Center)
+                                .wrapping(iced::widget::text::Wrapping::Word),
+                        )
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(iced::alignment::Horizontal::Center)
+                        .align_y(iced::alignment::Vertical::Center)
+                        .padding([2.0, 6.0]),
                     )
-                    .width(Length::Fixed(120.0))
-                    .height(Length::Fixed(28.0))
+                    .width(Length::FillPortion(3))
+                    .height(Length::Fixed(40.0))
                     .padding(0.0)
                     .style(lpm_nav_settings_move_button_style)
                     .on_press(Message::OpenProgramUpdateRelease),
                     button(
-                        container(text(ui_text(self.language, "다음에 하기")).size(11))
-                            .width(Length::Fill)
-                            .height(Length::Fill)
-                            .align_x(iced::alignment::Horizontal::Center)
-                            .align_y(iced::alignment::Vertical::Center),
+                        container(
+                            text(ui_text(self.language, "다음에 하기"))
+                                .size(11)
+                                .align_x(iced::alignment::Horizontal::Center)
+                                .wrapping(iced::widget::text::Wrapping::Word),
+                        )
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(iced::alignment::Horizontal::Center)
+                        .align_y(iced::alignment::Vertical::Center)
+                        .padding([2.0, 6.0]),
                     )
-                    .width(Length::Fixed(96.0))
-                    .height(Length::Fixed(28.0))
+                    .width(Length::FillPortion(2))
+                    .height(Length::Fixed(40.0))
                     .padding(0.0)
                     .style(lpm_nav_settings_move_button_style)
                     .on_press(Message::DismissProgramUpdateNotice),
@@ -2490,9 +2548,8 @@ impl App {
             .width(Length::Fill)
             .align_x(iced::Alignment::Center),
         )
-        .width(Length::Fixed(260.0))
-        .height(Length::Fixed(210.0))
-        .padding([18.0, 20.0])
+        .width(Length::Fixed(320.0))
+        .padding([20.0, 22.0])
         .style(lpm_nav_dashboard_update_popup_card_style);
 
         let scrim = container(Space::new())
